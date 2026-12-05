@@ -5,6 +5,7 @@ import json
 import threading
 import logging
 import requests
+import secrets
 from typing import List, Dict, Optional, Any, Set
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,7 +46,7 @@ import numpy as np
 
 # Web API imports (FastAPI + uvicorn)
 try:
-    from fastapi import FastAPI, Request, HTTPException
+    from fastapi import Depends, FastAPI, Header, Request, HTTPException
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse, Response
     import uvicorn
@@ -73,7 +74,7 @@ class Settings:
     PING_INTERVAL: int = 10
     PING_URL: str = os.environ.get("PING_URL", "")
     # CORS / API settings - Enhanced CORS configuration
-    ALLOWED_ORIGINS: str = os.environ.get("ALLOWED_ORIGINS", "*")
+    ALLOWED_ORIGINS: str = os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000")
     ALLOWED_METHODS: str = os.environ.get("ALLOWED_METHODS", "*")
     ALLOWED_HEADERS: str = os.environ.get("ALLOWED_HEADERS", "*")
     ALLOW_CREDENTIALS: bool = os.environ.get("ALLOW_CREDENTIALS", "False").lower() == "true"
@@ -81,8 +82,16 @@ class Settings:
     API_PORT: int = int(os.environ.get("MODEL_API_PORT", "8000"))
     # New setting to control API server startup
     ENABLE_API_SERVER: bool = os.environ.get("ENABLE_API_SERVER", "False").lower() == "true"
+    API_KEY: str = os.environ.get("API_KEY", "")
+
+    def validate_runtime_security(self) -> None:
+        if self.ENABLE_API_SERVER and not self.API_KEY.strip():
+            raise ValueError("API_KEY must be configured when ENABLE_API_SERVER is true")
+        if self.ENABLE_API_SERVER and "*" in self.ALLOWED_ORIGINS:
+            raise ValueError("ALLOWED_ORIGINS must list explicit origins when ENABLE_API_SERVER is true")
 
 settings = Settings()
+settings.validate_runtime_security()
 
 # Logging
 logging.basicConfig(
@@ -203,6 +212,21 @@ _last_gc_run = time.time()
 # Ping controls
 _ping_thread = None
 _ping_running = False
+
+
+def require_api_key(
+    authorization: Optional[str] = Header(default=None),
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+) -> None:
+    """Protect API operations while leaving the health probe public."""
+    configured = settings.API_KEY.strip()
+    if not configured:
+        raise HTTPException(status_code=503, detail="API authentication is not configured")
+    candidate = (x_api_key or "").strip()
+    if not candidate and authorization and authorization.lower().startswith("bearer "):
+        candidate = authorization.split(" ", 1)[1].strip()
+    if not candidate or not secrets.compare_digest(candidate, configured):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key", headers={"WWW-Authenticate": "Bearer"})
 
 # ------------------ 
 # Persistence helpers
@@ -773,7 +797,7 @@ def _create_api_app() -> Optional[FastAPI]:
     app = FastAPI(title="Model Server API (with Enhanced CORS)")
 
     configured_origins = [value.strip() for value in settings.ALLOWED_ORIGINS.split(",") if value.strip()]
-    allow_origins = configured_origins or ["*"]
+    allow_origins = configured_origins or ["http://localhost:3000"]
     allow_credentials = settings.ALLOW_CREDENTIALS and allow_origins != ["*"]
 
     app.add_middleware(
@@ -794,14 +818,14 @@ def _create_api_app() -> Optional[FastAPI]:
     async def api_health():
         return JSONResponse(content=health())
 
-    @app.get("/api/search")
+    @app.get("/api/search", dependencies=[Depends(require_api_key)])
     async def api_search(q: Optional[str] = None, topk: int = 10):
         if not q:
             return JSONResponse(content={"error": "Missing query parameter 'q'"}, status_code=400)
         res = search(q, topk)
         return JSONResponse(content=res)
 
-    @app.post("/api/search")
+    @app.post("/api/search", dependencies=[Depends(require_api_key)])
     async def api_search_post(req: Request):
         try:
             body = await req.json()
@@ -815,7 +839,7 @@ def _create_api_app() -> Optional[FastAPI]:
             logger.error(f"Error in api_search_post: {e}")
             return JSONResponse(content={"error": "Invalid JSON payload"}, status_code=400)
 
-    @app.post("/api/embeddings")
+    @app.post("/api/embeddings", dependencies=[Depends(require_api_key)])
     async def api_embeddings(req: Request):
         try:
             body = await req.json()
@@ -825,8 +849,8 @@ def _create_api_app() -> Optional[FastAPI]:
             logger.error(f"Error in api_embeddings: {e}")
             return JSONResponse(content={"error": "Invalid JSON payload"}, status_code=400)
 
-    @app.post("/api/reindex")
-    @app.post("/reindex")
+    @app.post("/api/reindex", dependencies=[Depends(require_api_key)])
+    @app.post("/reindex", dependencies=[Depends(require_api_key)])
     async def api_reindex(req: Request):
         try:
             body = await req.json()
@@ -839,7 +863,7 @@ def _create_api_app() -> Optional[FastAPI]:
             return JSONResponse(content={"error": "Invalid reindex payload"}, status_code=400)
 
     # Additional endpoint for direct CORS testing
-    @app.get("/api/cors-test")
+    @app.get("/api/cors-test", dependencies=[Depends(require_api_key)])
     async def cors_test():
         return JSONResponse(content={"message": "CORS is working!", "timestamp": time.time()})
 

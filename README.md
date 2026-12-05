@@ -14,6 +14,7 @@ FastAPI and Streamlit reference service for embedding product text with the chec
 - Bounded query length and `topk` validation.
 - `/api/reindex` and `/reindex` for local product fixtures.
 - `/api/search`, `/api/embeddings`, and `/api/health` endpoints.
+- API operations use `X-API-Key` or `Authorization: Bearer <API_KEY>`; `/api/health` remains public for probes.
 - Streamlit operator UI through `streamlit run app.py`.
 - Atomic JSON/index persistence under the ignored `index/` runtime directory.
 
@@ -56,6 +57,7 @@ Index three local records:
 
 ```powershell
 curl.exe -X POST http://127.0.0.1:9000/reindex `
+  -H "X-API-Key: $env:API_KEY" `
   -H "Content-Type: application/json" `
   -d '[{"product_id":"1","text":"wireless Bluetooth headphones with noise cancellation"},{"product_id":"2","text":"gaming mechanical keyboard with RGB lighting"},{"product_id":"3","text":"smartphone with a high-resolution camera and 5G"}]'
 ```
@@ -63,10 +65,10 @@ curl.exe -X POST http://127.0.0.1:9000/reindex `
 Query the persisted index:
 
 ```powershell
-curl.exe "http://127.0.0.1:9000/api/search?q=wireless%20headphones&topk=3"
+curl.exe -H "X-API-Key: $env:API_KEY" "http://127.0.0.1:9000/api/search?q=wireless%20headphones&topk=3"
 ```
 
-The reindex and search routes are intended for local fixtures. Add authentication, rate limiting, tenant isolation, and a reviewed persistence store before exposing them beyond a trusted development environment.
+The reindex and search routes are intended for local fixtures. Configure a strong `API_KEY`, explicit `ALLOWED_ORIGINS`, rate limiting, tenant isolation, and a reviewed persistence store before exposing them beyond a trusted development environment. Enabling the embedded API without an API key fails closed.
 
 ## Measured local evidence
 
