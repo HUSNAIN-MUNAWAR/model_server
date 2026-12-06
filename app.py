@@ -10,7 +10,6 @@ from typing import List, Dict, Optional, Any, Set
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from dataclasses import dataclass
-import gc
 
 # Optional accelerated libs
 SentenceTransformer = None
@@ -33,16 +32,16 @@ except Exception:
     logging.getLogger().error("sentence-transformers not available - this is required!")
 
 try:
-    import onnxruntime as ort
+    import onnxruntime as ort  # noqa: F401
     _HAS_ONNX = True
     logging.getLogger().info("ONNX Runtime loaded successfully")
 except Exception:
     logging.getLogger().info("ONNX Runtime not available, using standard model")
 
 # Streamlit UI imports
-import streamlit as st
-from streamlit.runtime.scriptrunner import add_script_run_ctx
-import numpy as np
+import streamlit as st  # noqa: E402
+from streamlit.runtime.scriptrunner import add_script_run_ctx  # noqa: E402
+import numpy as np  # noqa: E402
 
 # Web API imports (FastAPI + uvicorn)
 try:
@@ -323,8 +322,8 @@ class FaissIndex:
         if qvec.dtype != np.float32:
             qvec = qvec.astype('float32')
         qvec = self.l2_normalize_np(qvec).astype('float32')
-        D, I = self.index.search(qvec, topk)
-        return D, I
+        distances, indices = self.index.search(qvec, topk)
+        return distances, indices
     
     def ntotal(self) -> int:
         try:
@@ -575,7 +574,6 @@ def search(q: str, topk: int = 10):
         ensure_index_impl(_dim)
     
     start = time.time()
-    
     try:
         with _encode_semaphore:
             qvec = model.encode(
@@ -586,7 +584,6 @@ def search(q: str, topk: int = 10):
             )
             qvec = np.array(qvec)
             qvec = _index_impl.l2_normalize_np(qvec).astype('float32')
-            enc_ms = (time.time() - start) * 1000.0
     except Exception as e:
         logger.exception('Encode error: %s', e)
         return {"error": 'Failed to encode query'}
@@ -596,17 +593,17 @@ def search(q: str, topk: int = 10):
             original_nprobe = _index_impl.index.nprobe
             _index_impl.index.nprobe = settings.FAISS_NPROBE
         
-        D, I = _index_impl.search(qvec, topk)
+        distances, indices = _index_impl.search(qvec, topk)
         
         if hasattr(_index_impl.index, 'nprobe'):
             _index_impl.index.nprobe = original_nprobe
             
         results: List[SearchResult] = []
         
-        if I.shape[1] == 0:
+        if indices.shape[1] == 0:
             return []
         
-        for score, idx in zip(D[0], I[0]):
+        for score, idx in zip(distances[0], indices[0]):
             if int(idx) == -1:
                 continue
             pid = _mapping.get(int(idx))
