@@ -3,6 +3,7 @@
 !.env.example
 server.log
 __pycache__/
+.venv/
 .mypy_cache/
 *.py[cod]
 # Runtime index, mapping, manifest, and tombstone files are local state.

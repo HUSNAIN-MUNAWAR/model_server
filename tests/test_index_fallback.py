@@ -3,7 +3,7 @@ import pytest
 
 import numpy as np
 
-from app import NumpyIndex, _normalize_topk
+from app import NumpyIndex, SearchResult, _normalize_topk
 from fastapi.testclient import TestClient
 import app as model_server
 
@@ -59,3 +59,65 @@ def test_enabled_api_server_requires_api_key() -> None:
     config.API_KEY = ""
     with pytest.raises(ValueError, match="API_KEY"):
         config.validate_runtime_security()
+
+
+def test_reindex_replaces_existing_product_and_invalidates_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class FakeModel:
+        def encode(self, texts, **_kwargs):
+            return np.asarray(
+                [[1.0, 0.0] if "new" in text else [0.0, 1.0] for text in texts],
+                dtype="float32",
+            )
+
+    index = NumpyIndex(2, str(tmp_path / "products.index"))
+    index.add_with_ids(
+        np.array([[0.0, 1.0]], dtype="float32"),
+        np.array([5], dtype="int64"),
+    )
+
+    monkeypatch.setattr(model_server, "initialize_runtime_state", lambda: None)
+    monkeypatch.setattr(model_server, "ensure_index_impl", lambda _dim: None)
+    monkeypatch.setattr(model_server, "get_model_safe", lambda: FakeModel())
+    monkeypatch.setattr(model_server, "_dim", 2)
+    monkeypatch.setattr(model_server, "_model_meta", {"name": "fake", "dim": 2})
+    monkeypatch.setattr(model_server, "_index_impl", index)
+    monkeypatch.setattr(model_server, "_mapping", {5: "p1"})
+    monkeypatch.setattr(model_server, "_rev_map", {"p1": 5})
+    monkeypatch.setattr(model_server, "_next_id_counter", 6)
+    monkeypatch.setattr(model_server, "_tombstones", {"p1"})
+    monkeypatch.setattr(model_server, "MAPPING_PATH", str(tmp_path / "mapping.json"))
+    monkeypatch.setattr(
+        model_server, "TOMBSTONE_PATH", str(tmp_path / "tombstones.json")
+    )
+    monkeypatch.setattr(model_server, "MANIFEST_PATH", str(tmp_path / "manifest.json"))
+
+    model_server._query_cache.clear()
+    model_server._query_cache.put("old query", 1, [SearchResult("p1", 0.9)])
+
+    result = model_server.reindex_items([{"product_id": "p1", "text": "new text"}])
+
+    assert result["count"] == 1
+    assert index.ids.tolist() == [6]
+    assert model_server._mapping == {6: "p1"}
+    assert model_server._rev_map == {"p1": 6}
+    assert model_server._tombstones == set()
+    assert model_server._query_cache.get("old query", 1) is None
+
+
+def test_reconcile_removes_duplicate_and_unmapped_vectors(
+    tmp_path: Path, monkeypatch
+) -> None:
+    index = NumpyIndex(2, str(tmp_path / "products.index"))
+    index.add_with_ids(
+        np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype="float32"),
+        np.array([1, 1, 99], dtype="int64"),
+    )
+
+    monkeypatch.setattr(model_server, "_index_impl", index)
+    monkeypatch.setattr(model_server, "_mapping", {1: "p1"})
+
+    assert model_server._reconcile_index_mapping() is True
+    assert index.ids.tolist() == [1]
+    assert index.ntotal() == 1

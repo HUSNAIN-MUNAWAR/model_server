@@ -17,6 +17,8 @@ FastAPI and Streamlit reference service for embedding product text with the chec
 - API operations use `X-API-Key` or `Authorization: Bearer <API_KEY>`; `/api/health` remains public for probes.
 - Streamlit operator UI through `streamlit run app.py`.
 - Atomic JSON/index persistence under the ignored `index/` runtime directory.
+- Runtime initialization is performed for both ASGI startup and direct core calls; health reports mapping/index consistency.
+- Reindexing is idempotent by `product_id`: replacing a record removes its prior vector and invalidates cached queries.
 
 ## Architecture and data flow
 
@@ -33,6 +35,8 @@ flowchart LR
 ```
 
 The NumPy fallback is intentionally exact and suitable for local or small indexes. It is not presented as an HNSW or distributed-search implementation.
+
+The checked-in model export records Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0` in `config_sentence_transformers.json`; `requirements.txt` pins those versions to avoid silently loading the artifact with an older runtime.
 
 ## Quick start
 
@@ -75,6 +79,8 @@ The reindex and search routes are intended for local fixtures. Configure a stron
 On 2026-11-23, the checked-in MiniLM model loaded on CPU with dimension `384`. A two-record local fixture was encoded through the NumPy fallback; the query `wireless headphones` ranked `p1` at cosine score `0.9394` above `p2` at `0.5778`. This is a smoke demonstration, not a benchmark or a quality evaluation over a representative corpus.
 
 The persisted model is `model/all-MiniLM-L6-v2`. The source records used for the smoke run were local synthetic product descriptions; no customer data was involved.
+
+On 2026-12-10, a fresh process loaded the same real model and reconciled the persisted NumPy index. The operational gate reindexed five distinct records, grew the index from 100 to 105 records, and ended with `mapping_consistent=true`, zero duplicate vectors, zero unmapped vectors, and zero missing vectors. API checks returned health `200`, unauthorized search `401`, and authorized search `200`. A five-query semantic fixture achieved `2/5` top-1 matches; this is limited local evidence only and is not a production relevance benchmark. The host interpreter used for this run reported Sentence Transformers `3.4.1`, while the checked-in model export and requirements target `5.1.0`; exact-version validation remains required in a clean environment.
 
 ## Validation
 

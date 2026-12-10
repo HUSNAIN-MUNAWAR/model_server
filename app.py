@@ -193,6 +193,12 @@ class QueryCache:
                 del self.cache[lru_key]
             self.cache[key] = CachedQuery(results=results, timestamp=time.time())
 
+    def clear(self) -> None:
+        """Invalidate cached results after the indexed corpus changes."""
+        with self.lock:
+            self.cache.clear()
+            self.last_cleanup = time.time()
+
     def _cleanup(self):
         now = time.time()
         expired_keys = [
@@ -225,6 +231,8 @@ _executor = ThreadPoolExecutor(
 )
 _persist_lock = threading.Lock()
 _persist_scheduled = False
+_runtime_state_lock = threading.RLock()
+_runtime_initialized = False
 
 _query_cache = QueryCache(max_size=10000, ttl_seconds=settings.CACHE_TTL_SECONDS)
 _last_gc_run = time.time()
@@ -583,18 +591,143 @@ def ensure_index_impl(dim: int):
         _index_impl.load()
 
 
+def _index_ids() -> set[int]:
+    """Return persisted vector IDs for either the FAISS or NumPy backend."""
+    if _index_impl is None:
+        return set()
+
+    ids = getattr(_index_impl, "ids", None)
+    if ids is not None:
+        return {int(value) for value in np.asarray(ids).reshape(-1).tolist()}
+
+    raw_ids = load_json(IDS_PATH, [])
+    return {int(value) for value in raw_ids}
+
+
+def _canonicalize_mapping() -> bool:
+    """Keep one current vector ID per product and rebuild the reverse map."""
+    global _mapping, _rev_map
+
+    latest_by_product: Dict[str, int] = {}
+    for item_id, product_id in sorted(_mapping.items()):
+        latest_by_product[product_id] = item_id
+
+    canonical = {
+        item_id: product_id for product_id, item_id in latest_by_product.items()
+    }
+    changed = canonical != _mapping
+    _mapping = canonical
+    _rev_map = {product_id: item_id for item_id, product_id in _mapping.items()}
+    return changed
+
+
+def _reconcile_index_mapping() -> bool:
+    """Remove vectors that have no durable product mapping."""
+    if _index_impl is None:
+        return False
+
+    changed = False
+    if isinstance(_index_impl, NumpyIndex) and len(_index_impl.ids) > len(
+        set(int(value) for value in _index_impl.ids.tolist())
+    ):
+        seen: set[int] = set()
+        keep_positions: list[int] = []
+        for position, value in enumerate(_index_impl.ids.tolist()):
+            item_id = int(value)
+            if item_id not in seen:
+                seen.add(item_id)
+                keep_positions.append(position)
+        logger.warning(
+            "Removing %d duplicate NumPy vectors",
+            len(_index_impl.ids) - len(keep_positions),
+        )
+        _index_impl.vectors = _index_impl.vectors[keep_positions]
+        _index_impl.ids = _index_impl.ids[keep_positions]
+        _index_impl.persist()
+        changed = True
+
+    stale_ids = _index_ids() - set(_mapping)
+    if not stale_ids:
+        return changed
+
+    logger.warning("Removing %d stale vectors with no product mapping", len(stale_ids))
+    _index_impl.remove_ids(np.asarray(sorted(stale_ids), dtype="int64"))
+    return True
+
+
+def initialize_runtime_state() -> None:
+    """Load durable state and the real model exactly once per process."""
+    global _mapping, _rev_map, _next_id_counter, _dim, _runtime_initialized
+
+    with _runtime_state_lock:
+        if _runtime_initialized:
+            return
+
+        os.makedirs(INDEX_DIR, exist_ok=True)
+        load_tombstones()
+        _mapping = load_mapping(MAPPING_PATH)
+        _rev_map = {product_id: item_id for item_id, product_id in _mapping.items()}
+        manifest = load_manifest() or {}
+        _next_id_counter = int(
+            manifest.get("next_id_counter", max(_mapping.keys()) + 1 if _mapping else 0)
+        )
+
+        model = get_model_safe()
+        if _dim is None:
+            _dim = 384  # default for all-MiniLM-L6-v2
+
+        mapping_changed = _canonicalize_mapping()
+        index_changed = False
+        if model is not None:
+            try:
+                ensure_index_impl(_dim)
+                index_changed = _reconcile_index_mapping()
+            except Exception:
+                logger.exception("Failed to initialize or reconcile index")
+        else:
+            logger.warning("Model not loaded, index initialization skipped")
+
+        if mapping_changed:
+            save_mapping(_mapping)
+        if index_changed:
+            _query_cache.clear()
+        save_manifest()
+        _runtime_initialized = True
+
+
 # ------------------
 # Core API functions
 # ------------------
 def health():
+    initialize_runtime_state()
+    index_ids = _index_ids()
+    mapping_ids = set(_mapping)
+    index_size = _index_impl.ntotal() if _index_impl else 0
+    duplicate_index_vectors = max(index_size - len(index_ids), 0)
+    unmapped_index_vectors = len(index_ids - mapping_ids)
+    missing_index_vectors = (
+        len(mapping_ids - index_ids) if _index_impl else len(mapping_ids)
+    )
+    mapping_consistent = (
+        _index_impl is not None
+        and index_size == len(_mapping)
+        and duplicate_index_vectors == 0
+        and unmapped_index_vectors == 0
+        and missing_index_vectors == 0
+        and len(_rev_map) == len(_mapping)
+    )
     return {
-        "status": "ok",
+        "status": "ok" if _model is not None and mapping_consistent else "degraded",
         "model_loaded": _model is not None,
         "model_version": _model_meta.get("name") if _model_meta else None,
-        "index_size": _index_impl.ntotal() if _index_impl else 0,
+        "index_size": index_size,
         "timestamp": int(time.time()),
         "mapping_count": len(_mapping),
         "tombstones": len(_tombstones),
+        "mapping_consistent": mapping_consistent,
+        "duplicate_index_vectors": duplicate_index_vectors,
+        "unmapped_index_vectors": unmapped_index_vectors,
+        "missing_index_vectors": missing_index_vectors,
     }
 
 
@@ -609,6 +742,7 @@ def _normalize_topk(topk: Any) -> int:
 
 
 def search(q: str, topk: int = 10):
+    initialize_runtime_state()
     if not isinstance(q, str) or not q.strip():
         return {"error": "Missing query parameter"}
 
@@ -681,6 +815,7 @@ def search(q: str, topk: int = 10):
 
 
 def embeddings_endpoint(payload):
+    initialize_runtime_state()
     model = get_model_safe()
     if model is None:
         return {"error": "Model not loaded"}
@@ -772,6 +907,7 @@ def reindex_items(items: Any):
         seen.add(product_id)
         records.append((product_id, text[: settings.MAX_QUERY_LENGTH]))
 
+    initialize_runtime_state()
     model = get_model_safe()
     if model is None:
         return {"error": "Model not loaded"}
@@ -790,20 +926,42 @@ def reindex_items(items: Any):
             ),
             dtype="float32",
         )
-        ids = np.arange(
-            _next_id_counter, _next_id_counter + len(records), dtype="int64"
-        )
-        _index_impl.add_with_ids(vectors, ids)
+        with _index_lock:
+            replacement_ids = np.asarray(
+                [
+                    _rev_map[product_id]
+                    for product_id, _ in records
+                    if product_id in _rev_map
+                ],
+                dtype="int64",
+            )
+            ids = np.arange(
+                _next_id_counter, _next_id_counter + len(records), dtype="int64"
+            )
+            _index_impl.add_with_ids(vectors, ids)
+            try:
+                if replacement_ids.size:
+                    _index_impl.remove_ids(replacement_ids)
+            except Exception:
+                _index_impl.remove_ids(ids)
+                raise
+
+            for old_id in replacement_ids.tolist():
+                _mapping.pop(int(old_id), None)
+            for product_id, item_id in zip(
+                (product_id for product_id, _ in records), ids
+            ):
+                _mapping[int(item_id)] = product_id
+                _rev_map[product_id] = int(item_id)
+            _next_id_counter += len(records)
+            _tombstones.difference_update(seen)
+            save_mapping(_mapping)
+            save_tombstones()
+            save_manifest()
+            _query_cache.clear()
     except Exception:
         logger.exception("Reindex failed")
         return {"error": "Failed to encode or persist records"}
-
-    for product_id, item_id in zip((product_id for product_id, _ in records), ids):
-        _mapping[int(item_id)] = product_id
-        _rev_map[product_id] = int(item_id)
-    _next_id_counter += len(records)
-    save_mapping(_mapping)
-    save_manifest()
     return {
         "count": len(records),
         "index_size": _index_impl.ntotal(),
@@ -1109,33 +1267,7 @@ def main():
 # Startup
 # ------------------
 def startup_event():
-    global _mapping, _rev_map, _next_id_counter, _dim
-    os.makedirs(INDEX_DIR, exist_ok=True)
-    load_tombstones()
-    _mapping = load_mapping(MAPPING_PATH)
-    _rev_map = {v: k for k, v in _mapping.items()}
-    manifest = load_manifest() or {}
-    _next_id_counter = int(
-        manifest.get("next_id_counter", max(_mapping.keys()) + 1 if _mapping else 0)
-    )
-
-    model = get_model_safe()
-
-    if _dim is None:
-        _dim = 384  # default for all-MiniLM-L6-v2
-
-    if model is not None:
-        try:
-            ensure_index_impl(_dim)
-        except Exception:
-            logger.exception("Failed to initialize index")
-    else:
-        logger.warning("Model not loaded, index initialization skipped")
-
-    try:
-        save_manifest()
-    except Exception:
-        logger.exception("Failed to save manifest on startup")
+    initialize_runtime_state()
 
     logger.info(
         "Startup complete. model_loaded=%s index_size=%d",
