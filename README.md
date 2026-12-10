@@ -47,6 +47,14 @@ python -m pip install -r requirements.txt
 uvicorn app:app --host 127.0.0.1 --port 9000
 ```
 
+For the complete local validation suite, install the declared development dependencies instead:
+
+```powershell
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python -m ruff check app.py tests
+```
+
 Open <http://127.0.0.1:9000/docs>. The health endpoint is <http://127.0.0.1:9000/api/health>.
 
 The Streamlit UI is optional:
@@ -80,12 +88,15 @@ On 2026-11-23, the checked-in MiniLM model loaded on CPU with dimension `384`. A
 
 The persisted model is `model/all-MiniLM-L6-v2`. The source records used for the smoke run were local synthetic product descriptions; no customer data was involved.
 
-On 2026-12-10, a fresh process loaded the same real model and reconciled the persisted NumPy index. The operational gate reindexed five distinct records, grew the index from 100 to 105 records, and ended with `mapping_consistent=true`, zero duplicate vectors, zero unmapped vectors, and zero missing vectors. API checks returned health `200`, unauthorized search `401`, and authorized search `200`. A five-query semantic fixture achieved `2/5` top-1 matches; this is limited local evidence only and is not a production relevance benchmark. The host interpreter used for this run reported Sentence Transformers `3.4.1`, while the checked-in model export and requirements target `5.1.0`; exact-version validation remains required in a clean environment.
+On 2026-12-10, a fresh process loaded the same real model and reconciled the persisted NumPy index. The operational gate reindexed five distinct records, grew the index from 100 to 105 records, and ended with `mapping_consistent=true`, zero duplicate vectors, zero unmapped vectors, and zero missing vectors. API checks returned health `200`, unauthorized search `401`, and authorized search `200`. A five-query semantic fixture achieved `2/5` top-1 matches; this is limited local evidence only and is not a production relevance benchmark.
+
+The exact pinned stack was subsequently validated in an isolated short-path Python 3.12 environment: Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0+cpu` loaded the checked-in model and produced finite 384-dimensional embeddings. The same environment ran the FastAPI health path with `status=ok`, `model_loaded=true`, `index_size=105`, `mapping_consistent=true`, and zero duplicate/unmapped/missing vectors. The full test suite passed `7` tests in `74.89s`; the only warning was a Starlette deprecation warning. FAISS was not installed for this validation, so the exact NumPy fallback was exercised. These results close the environment-compatibility gap but do not establish representative retrieval quality, production latency, multi-tenant isolation, deployment, or hosted-CI qualification.
 
 ## Validation
 
 ```powershell
 py -3.12 -m compileall -q app.py
+py -3.12 -m pip install -r requirements-dev.txt
 py -3.12 -m pytest -q
 ```
 
