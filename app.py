@@ -1178,10 +1178,10 @@ def start_api_server():
 # ------------------
 def main():
     st.set_page_config(
-        page_title="Ultra Fast Semantic Search Server", page_icon="🔍", layout="wide"
+        page_title="Semantic Search Model Server", page_icon="🔍", layout="wide"
     )
 
-    st.title("Ultra Fast Semantic Search Server (Streamlit + API)")
+    st.title("Semantic Search Model Server (Streamlit + API)")
 
     if "initialized" not in st.session_state:
         startup_event()
