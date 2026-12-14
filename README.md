@@ -92,6 +92,8 @@ On 2026-12-10, a fresh process loaded the same real model and reconciled the per
 
 The exact pinned stack was subsequently validated in an isolated short-path Python 3.12 environment: Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0+cpu` loaded the checked-in model and produced finite 384-dimensional embeddings. The same environment ran the FastAPI health path with `status=ok`, `model_loaded=true`, `index_size=105`, `mapping_consistent=true`, and zero duplicate/unmapped/missing vectors. The full test suite passed `7` tests in `74.89s`; the only warning was a Starlette deprecation warning. FAISS was not installed for this validation, so the exact NumPy fallback was exercised. These results close the environment-compatibility gap but do not establish representative retrieval quality, production latency, multi-tenant isolation, deployment, or hosted-CI qualification.
 
+The latest revalidation is recorded in [`docs/model-runtime-audit-2026-12-14.md`](docs/model-runtime-audit-2026-12-14.md). It confirms a fresh real-model load and healthy index, but also records that the current interpreter reports SentenceTransformers `3.4.1` rather than the declared `5.1.0`; the pinned-stack gate therefore remains open.
+
 ## Validation
 
 ```powershell
