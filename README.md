@@ -36,7 +36,7 @@ flowchart LR
 
 The NumPy fallback is intentionally exact and suitable for local or small indexes. It is not presented as an HNSW or distributed-search implementation.
 
-The checked-in model export records Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0` in `config_sentence_transformers.json`; `requirements.txt` pins those versions to avoid silently loading the artifact with an older runtime.
+The checked-in model export records Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0` in `config_sentence_transformers.json`; `requirements.txt` pins those versions. At model load, the service compares the installed releases with that contract and refuses to serve the model when they differ.
 
 ## Quick start
 
@@ -56,6 +56,8 @@ python -m ruff check app.py tests
 ```
 
 Open <http://127.0.0.1:9000/docs>. The health endpoint is <http://127.0.0.1:9000/api/health>.
+
+If the installed model stack does not match the checked-in contract, startup fails with the exact package mismatch. The health endpoint returns HTTP `503` with `runtime_contract_ok=false` and the expected/installed versions; it never reports a mismatched model as healthy.
 
 The Streamlit UI is optional:
 
@@ -92,7 +94,7 @@ On 2026-12-10, a fresh process loaded the same real model and reconciled the per
 
 The exact pinned stack was subsequently validated in an isolated short-path Python 3.12 environment: Sentence Transformers `5.1.0`, Transformers `4.55.2`, and PyTorch `2.8.0+cpu` loaded the checked-in model and produced finite 384-dimensional embeddings. The same environment ran the FastAPI health path with `status=ok`, `model_loaded=true`, `index_size=105`, `mapping_consistent=true`, and zero duplicate/unmapped/missing vectors. The full test suite passed `7` tests in `74.89s`; the only warning was a Starlette deprecation warning. FAISS was not installed for this validation, so the exact NumPy fallback was exercised. These results close the environment-compatibility gap but do not establish representative retrieval quality, production latency, multi-tenant isolation, deployment, or hosted-CI qualification.
 
-The latest revalidation is recorded in [`docs/model-runtime-audit-2026-12-14.md`](docs/model-runtime-audit-2026-12-14.md). It confirms a fresh real-model load and healthy index, but also records that the current interpreter reports SentenceTransformers `3.4.1` rather than the declared `5.1.0`; the pinned-stack gate therefore remains open.
+The latest revalidation is recorded in [`docs/model-runtime-audit-2026-12-14.md`](docs/model-runtime-audit-2026-12-14.md). It records that the current interpreter reports SentenceTransformers `3.4.1`, Transformers `4.57.6`, and PyTorch `2.7.1+cpu`; the runtime gate now fails closed with those exact mismatches instead of silently loading the model.
 
 ## Validation
 
@@ -102,7 +104,7 @@ py -3.12 -m pip install -r requirements-dev.txt
 py -3.12 -m pytest -q
 ```
 
-The tests cover deterministic NumPy-index ordering, persistence, and bounded `topk` validation. GitHub Actions repeats dependency installation, compilation, and the tests on Python 3.12.
+The tests cover deterministic NumPy-index ordering, persistence, bounded `topk` validation, and the model runtime contract. GitHub Actions repeats dependency installation, compilation, and the tests on Python 3.12.
 
 ## Configuration and security
 

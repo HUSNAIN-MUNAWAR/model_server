@@ -6,6 +6,7 @@ import threading
 import logging
 import requests
 import secrets
+from importlib import metadata as importlib_metadata
 from typing import List, Dict, Optional, Any, Set
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,6 +18,8 @@ faiss = None
 ort = None
 _HAS_FAISS = False
 _HAS_ONNX = False
+_runtime_contract: Optional[Dict[str, Any]] = None
+_runtime_contract_error: Optional[str] = None
 
 try:
     import faiss
@@ -506,8 +509,82 @@ def save_manifest():
 # ------------------
 # Model loading
 # ------------------
+_MODEL_RUNTIME_DISTRIBUTIONS = {
+    "sentence_transformers": "sentence-transformers",
+    "transformers": "transformers",
+    "pytorch": "torch",
+}
+
+
+def _runtime_release(version: str) -> str:
+    """Compare public release numbers while allowing a CPU build suffix."""
+    return version.split("+", 1)[0].strip()
+
+
+def _validate_model_runtime(path: str) -> Dict[str, Any]:
+    """Validate the installed runtime against the checked-in model contract.
+
+    A model may be loadable under a different dependency stack, but that is not
+    evidence that this service is running the declared artifact contract. The
+    service therefore refuses to load the model when a required distribution is
+    missing or its release differs.
+    """
+    global _runtime_contract
+
+    metadata_path = Path(path) / "config_sentence_transformers.json"
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        expected = {
+            key: str(value)
+            for key, value in metadata.get("__version__", {}).items()
+            if key in _MODEL_RUNTIME_DISTRIBUTIONS
+        }
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(
+            f"Model runtime contract is unreadable at {metadata_path}: {exc}"
+        ) from exc
+
+    missing_contract = sorted(
+        key for key in _MODEL_RUNTIME_DISTRIBUTIONS if key not in expected
+    )
+    installed: Dict[str, Optional[str]] = {}
+    mismatches = []
+    missing = []
+    for key, distribution in _MODEL_RUNTIME_DISTRIBUTIONS.items():
+        try:
+            version = importlib_metadata.version(distribution)
+        except importlib_metadata.PackageNotFoundError:
+            version = None
+            missing.append(f"{distribution} is not installed")
+        installed[key] = version
+        if version is not None and key in expected:
+            if _runtime_release(version) != _runtime_release(expected[key]):
+                mismatches.append(
+                    f"{distribution} installed={version}, expected={expected[key]}"
+                )
+
+    errors = []
+    if missing_contract:
+        errors.append(f"model metadata is missing {', '.join(missing_contract)}")
+    errors.extend(missing)
+    errors.extend(mismatches)
+    _runtime_contract = {
+        "ok": not errors,
+        "metadata": str(metadata_path),
+        "expected": expected,
+        "installed": installed,
+        "errors": errors,
+    }
+    if errors:
+        raise RuntimeError(
+            "Model runtime contract mismatch; install the pinned requirements "
+            f"before serving {Path(path).name}: " + "; ".join(errors)
+        )
+    return _runtime_contract
+
+
 def _load_model_from(path: str):
-    global _model, _model_meta, _dim
+    global _model, _model_meta, _dim, _runtime_contract_error
     if SentenceTransformer is None:
         raise RuntimeError("sentence-transformers library not available in environment")
 
@@ -517,6 +594,8 @@ def _load_model_from(path: str):
         logger.error("Model directory does not exist: %s", path)
         return None
 
+    _runtime_contract_error = None
+    _validate_model_runtime(path)
     model = SentenceTransformer(path)
     dim = model.get_sentence_embedding_dimension()
 
@@ -543,7 +622,7 @@ def _load_model_from(path: str):
 
 
 def get_model_safe() -> Optional[SentenceTransformer]:
-    global _model, _dim, _model_meta
+    global _model, _dim, _model_meta, _runtime_contract_error
     with _model_lock:
         if _model is not None:
             return _model
@@ -565,8 +644,9 @@ def get_model_safe() -> Optional[SentenceTransformer]:
 
         try:
             return _load_model_from(model_dir)
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to load model from: %s", model_dir)
+            _runtime_contract_error = str(exc)
             _model = None
             _dim = None
             _model_meta = None
@@ -716,8 +796,13 @@ def health():
         and missing_index_vectors == 0
         and len(_rev_map) == len(_mapping)
     )
+    runtime_contract_ok = bool(_runtime_contract and _runtime_contract.get("ok"))
     return {
-        "status": "ok" if _model is not None and mapping_consistent else "degraded",
+        "status": (
+            "ok"
+            if _model is not None and mapping_consistent and runtime_contract_ok
+            else "degraded"
+        ),
         "model_loaded": _model is not None,
         "model_version": _model_meta.get("name") if _model_meta else None,
         "index_size": index_size,
@@ -728,6 +813,9 @@ def health():
         "duplicate_index_vectors": duplicate_index_vectors,
         "unmapped_index_vectors": unmapped_index_vectors,
         "missing_index_vectors": missing_index_vectors,
+        "runtime_contract_ok": runtime_contract_ok,
+        "runtime_contract": _runtime_contract,
+        "runtime_contract_error": _runtime_contract_error,
     }
 
 
@@ -1053,7 +1141,11 @@ def _create_api_app() -> Optional[FastAPI]:
 
     @app.get("/api/health")
     async def api_health():
-        return JSONResponse(content=health())
+        payload = health()
+        return JSONResponse(
+            content=payload,
+            status_code=200 if payload["status"] == "ok" else 503,
+        )
 
     @app.get("/api/search", dependencies=[Depends(require_api_key)])
     async def api_search(q: Optional[str] = None, topk: int = 10):
@@ -1268,6 +1360,9 @@ def main():
 # ------------------
 def startup_event():
     initialize_runtime_state()
+
+    if _runtime_contract_error:
+        raise RuntimeError(_runtime_contract_error)
 
     logger.info(
         "Startup complete. model_loaded=%s index_size=%d",

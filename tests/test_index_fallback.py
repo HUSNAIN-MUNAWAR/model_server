@@ -1,4 +1,5 @@
 from pathlib import Path
+import json
 import pytest
 
 import numpy as np
@@ -121,3 +122,70 @@ def test_reconcile_removes_duplicate_and_unmapped_vectors(
     assert model_server._reconcile_index_mapping() is True
     assert index.ids.tolist() == [1]
     assert index.ntotal() == 1
+
+
+def _write_runtime_metadata(path: Path) -> None:
+    (path / "config_sentence_transformers.json").write_text(
+        json.dumps(
+            {
+                "__version__": {
+                    "sentence_transformers": "5.1.0",
+                    "transformers": "4.55.2",
+                    "pytorch": "2.8.0+cpu",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_runtime_contract_rejects_mismatched_installed_stack(
+    tmp_path: Path, monkeypatch
+) -> None:
+    _write_runtime_metadata(tmp_path)
+    installed = {
+        "sentence-transformers": "3.4.1",
+        "transformers": "4.57.6",
+        "torch": "2.7.1+cpu",
+    }
+    monkeypatch.setattr(
+        model_server.importlib_metadata,
+        "version",
+        lambda distribution: installed[distribution],
+    )
+
+    with pytest.raises(RuntimeError, match="sentence-transformers installed=3.4.1"):
+        model_server._validate_model_runtime(str(tmp_path))
+
+    assert model_server._runtime_contract["ok"] is False
+    assert model_server._runtime_contract["installed"]["pytorch"] == "2.7.1+cpu"
+
+
+def test_runtime_contract_accepts_cpu_build_suffix(tmp_path: Path, monkeypatch) -> None:
+    _write_runtime_metadata(tmp_path)
+    installed = {
+        "sentence-transformers": "5.1.0",
+        "transformers": "4.55.2",
+        "torch": "2.8.0",
+    }
+    monkeypatch.setattr(
+        model_server.importlib_metadata,
+        "version",
+        lambda distribution: installed[distribution],
+    )
+
+    result = model_server._validate_model_runtime(str(tmp_path))
+
+    assert result["ok"] is True
+
+
+def test_startup_fails_clearly_after_runtime_contract_failure(monkeypatch) -> None:
+    monkeypatch.setattr(model_server, "initialize_runtime_state", lambda: None)
+    monkeypatch.setattr(
+        model_server,
+        "_runtime_contract_error",
+        "Model runtime contract mismatch; install requirements.txt",
+    )
+
+    with pytest.raises(RuntimeError, match="install requirements.txt"):
+        model_server.startup_event()
